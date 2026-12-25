@@ -89,17 +89,29 @@ export class TransactionService {
         return txHash
     }
 
+    private hexToArrayBuffer(hex: string): ArrayBuffer {
+        const cleanHex = hex.trim()
+        const bytes = new Uint8Array(cleanHex.length / 2)
+        for (let i = 0; i < cleanHex.length; i += 2) {
+            bytes[i / 2] = parseInt(cleanHex.slice(i, i + 2), 16)
+        }
+        return bytes.buffer
+    }
+
     private async submitToL1(txCbor: string): Promise<void> {
-        // Requires a backend API or Vite proxy (e.g. Blockfrost / Koios / Hexcore)
-        const response = await fetch('/api/transactions/submit', {
+        // Uses Koios Preprod API via Vite proxy (/api/koios -> https://preprod.koios.rest/api/v1)
+        const response = await fetch('/api/koios/submittx', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ txCbor })
+            headers: {
+                'Content-Type': 'application/cbor'
+            },
+            body: this.hexToArrayBuffer(txCbor)
         })
 
         if (!response.ok) {
+            const detail = await response.text().catch(() => '')
             throw new Error(
-                `Transaction submission failed (${response.status}). Configure backend or Vite proxy for /api/transactions/submit.`
+                `Transaction submission failed (${response.status})${detail ? `: ${detail}` : ''}`
             )
         }
     }

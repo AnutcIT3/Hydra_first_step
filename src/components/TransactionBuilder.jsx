@@ -63,9 +63,9 @@ export default function TransactionBuilder() {
 			)}
 
 			{!isHydra && (
-				<div className="notice notice-warning">
-					L1 transactions require a backend API or Vite proxy for <code>/api/addresses/:address/utxos</code> and{' '}
-					<code>/api/transactions/submit</code>.
+				<div className="notice notice-info">
+					L1 transactions use <strong>Koios Preprod API</strong> via Vite dev proxy (<code>/api/koios</code>).
+					Restart <code>npm run dev</code> after config changes.
 				</div>
 			)}
 

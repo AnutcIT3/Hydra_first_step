@@ -92,14 +92,61 @@ export class WalletService {
     }
 
     async queryUTxOs(address: string): Promise<UTxO[]> {
-        // Requires a backend API or Vite proxy (e.g. Blockfrost / Koios / Hexcore)
-        const response = await fetch(`/api/addresses/${address}/utxos`)
+        // Uses Koios Preprod API via Vite proxy (/api/koios -> https://preprod.koios.rest/api/v1)
+        const response = await fetch('/api/koios/address_utxos', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json'
+            },
+            body: JSON.stringify({ _addresses: [address] })
+        })
+
+        const contentType = response.headers.get('content-type') || ''
+
         if (!response.ok) {
+            const detail = await response.text().catch(() => '')
             throw new Error(
-                `Failed to fetch UTxOs (${response.status}). Configure backend or Vite proxy for /api/addresses/:address/utxos.`
+                `Failed to fetch L1 UTxOs from Koios (${response.status})${detail ? `: ${detail}` : ''}`
             )
         }
-        return response.json()
+
+        if (!contentType.includes('application/json')) {
+            throw new Error(
+                'Koios proxy returned non-JSON response. Make sure you are running via `npm run dev` (Vite proxy enabled).'
+            )
+        }
+
+        const koiosUtxos: Array<{
+            tx_hash: string
+            tx_index: number
+            address: string
+            value: string
+            datum_hash?: string | null
+            asset_list?: Array<{
+                policy_id: string
+                asset_name?: string | null
+                quantity: string
+            }> | null
+        }> = await response.json()
+
+        return koiosUtxos.map((item) => ({
+            input: {
+                txHash: item.tx_hash,
+                outputIndex: item.tx_index
+            },
+            output: {
+                address: item.address,
+                datumHash: item.datum_hash ?? undefined,
+                amount: [
+                    { unit: 'lovelace', quantity: String(item.value) },
+                    ...(item.asset_list || []).map((asset) => ({
+                        unit: `${asset.policy_id}${asset.asset_name || ''}`,
+                        quantity: String(asset.quantity)
+                    }))
+                ]
+            }
+        }))
     }
 
     getMnemonic(): string {
