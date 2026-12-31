@@ -3,10 +3,11 @@ import { appActions, useAppStore } from './stores/AppStore'
 import WalletManager from './components/WalletManager'
 import HydraConnection from './components/HydraConnection'
 import TransactionBuilder from './components/TransactionBuilder'
+import TokenManager from './components/TokenManager'
 import hydraSdkLogo from './assets/hydra-sdk.png'
 import './App.css'
 
-const TABS = ['wallet', 'hydra', 'transactions']
+const TABS = ['wallet', 'hydra', 'transactions', 'tokens']
 
 function App() {
 	const store = useAppStore()
@@ -97,6 +98,7 @@ function App() {
 					{activeTab === 'wallet' && <WalletManager />}
 					{activeTab === 'hydra' && <HydraConnection />}
 					{activeTab === 'transactions' && <TransactionBuilder />}
+					{activeTab === 'tokens' && <TokenManager />}
 				</div>
 			</main>
 		</div>

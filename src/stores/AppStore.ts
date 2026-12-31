@@ -6,7 +6,13 @@ import type { WalletAddresses, WalletBalance } from '../services/WalletService'
 import { hydraService } from '../services/HydraService'
 import type { HydraConfig } from '../services/HydraService'
 import { transactionService } from '../services/TransactionService'
-import type { TransactionRequest } from '../services/TransactionService'
+import type {
+    BurnTokenRequest,
+    BurnTokenResult,
+    MintTokenRequest,
+    MintTokenResult,
+    TransactionRequest
+} from '../services/TransactionService'
 
 export interface HydraMessageEntry {
     tag?: string
@@ -30,7 +36,16 @@ export interface AppState {
 
     // Transaction state
     pendingTransactions: string[]
-    transactionHistory: Array<{ txHash: string; isHydra: boolean; timestamp: string }>
+    transactionHistory: Array<{
+        txHash: string
+        isHydra: boolean
+        type?: 'tx' | 'mint' | 'burn'
+        timestamp: string
+    }>
+
+    // Token state
+    mintedTokens: MintTokenResult[]
+    lastBurnResult: BurnTokenResult | null
 
     // UI state
     loading: boolean
@@ -53,6 +68,9 @@ let state: AppState = {
 
     pendingTransactions: [],
     transactionHistory: [],
+
+    mintedTokens: [],
+    lastBurnResult: null,
 
     loading: false,
     error: null
@@ -231,6 +249,7 @@ export const appActions = {
                     {
                         txHash,
                         isHydra: Boolean(request.isHydra),
+                        type: 'tx',
                         timestamp: new Date().toISOString()
                     },
                     ...prev.transactionHistory
@@ -244,6 +263,71 @@ export const appActions = {
             }
 
             return txHash
+        } catch (error: any) {
+            setState({ error: error?.message || String(error) })
+            throw error
+        } finally {
+            setState({ loading: false })
+        }
+    },
+
+    // Token actions
+    async mintToken(request: MintTokenRequest) {
+        setState({ loading: true, error: null })
+
+        try {
+            const result = await transactionService.mintToken(request)
+            setState((prev) => ({
+                pendingTransactions: [result.txHash, ...prev.pendingTransactions],
+                transactionHistory: [
+                    {
+                        txHash: result.txHash,
+                        isHydra: false,
+                        type: 'mint',
+                        timestamp: new Date().toISOString()
+                    },
+                    ...prev.transactionHistory
+                ],
+                mintedTokens: [result, ...prev.mintedTokens]
+            }))
+
+            setTimeout(() => {
+                void appActions.updateBalance()
+            }, 5000)
+
+            return result
+        } catch (error: any) {
+            setState({ error: error?.message || String(error) })
+            throw error
+        } finally {
+            setState({ loading: false })
+        }
+    },
+
+    async burnToken(request: BurnTokenRequest) {
+        setState({ loading: true, error: null, lastBurnResult: null })
+
+        try {
+            const result = await transactionService.burnToken(request)
+            setState((prev) => ({
+                pendingTransactions: [result.txHash, ...prev.pendingTransactions],
+                transactionHistory: [
+                    {
+                        txHash: result.txHash,
+                        isHydra: false,
+                        type: 'burn',
+                        timestamp: new Date().toISOString()
+                    },
+                    ...prev.transactionHistory
+                ],
+                lastBurnResult: result
+            }))
+
+            setTimeout(() => {
+                void appActions.updateBalance()
+            }, 5000)
+
+            return result
         } catch (error: any) {
             setState({ error: error?.message || String(error) })
             throw error

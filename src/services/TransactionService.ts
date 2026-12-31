@@ -1,7 +1,7 @@
 // src/services/TransactionService.ts
 import { TxBuilder } from '@hydra-sdk/transaction'
-import type { CardanoWASM } from '@hydra-sdk/cardano-wasm'
-import { Deserializer } from '@hydra-sdk/core'
+import { CardanoWASM } from '@hydra-sdk/cardano-wasm'
+import { DEFAULT_PROTOCOL_PARAMETERS, Deserializer, stringToHex } from '@hydra-sdk/core'
 import type { UTxO } from '@hydra-sdk/core'
 import { walletService } from './WalletService'
 import { hydraService } from './HydraService'
@@ -23,6 +23,49 @@ export interface ContractSpendRequest {
     recipient: string
     amount: string
     plutusVersion?: PlutusVersion
+}
+
+export interface MintPolicyInfo {
+    nativeScript: CardanoWASM.NativeScript
+    policyId: string
+    scriptCbor: string
+    paymentKeyHash: string
+}
+
+export interface MintTokenRequest {
+    assetName: string
+    quantity: string
+    recipient?: string
+    lovelace?: string
+    expirySlot?: number
+    metadata?: Record<string, any>
+}
+
+export interface MintTokenResult {
+    txHash: string
+    policyId: string
+    assetName: string
+    assetNameHex: string
+    unit: string
+    quantity: string
+    scriptCbor: string
+}
+
+export interface BurnTokenRequest {
+    policyId?: string
+    assetName?: string
+    assetNameHex?: string
+    quantity: string
+    scriptCbor?: string
+    expirySlot?: number
+}
+
+export interface BurnTokenResult {
+    txHash: string
+    policyId: string
+    assetNameHex: string
+    unit: string
+    burnedQuantity: string
 }
 
 export class TransactionService {
@@ -89,13 +132,361 @@ export class TransactionService {
         return txHash
     }
 
-    private hexToArrayBuffer(hex: string): ArrayBuffer {
+    private hexToBytes(hex: string): Uint8Array {
         const cleanHex = hex.trim()
+        if (!cleanHex) {
+            return new Uint8Array(0)
+        }
         const bytes = new Uint8Array(cleanHex.length / 2)
         for (let i = 0; i < cleanHex.length; i += 2) {
             bytes[i / 2] = parseInt(cleanHex.slice(i, i + 2), 16)
         }
-        return bytes.buffer
+        return bytes
+    }
+
+    private hexToArrayBuffer(hex: string): ArrayBuffer {
+        const bytes = this.hexToBytes(hex)
+        return bytes.buffer as ArrayBuffer
+    }
+
+    private buildMultiAssetFromAmounts(
+        amounts: Array<{ unit: string; quantity: string }>
+    ): CardanoWASM.MultiAsset | null {
+        const policyMap = new Map<string, Map<string, bigint>>()
+
+        for (const asset of amounts) {
+            if (asset.unit === 'lovelace') continue
+            const policyId = asset.unit.slice(0, 56)
+            const assetNameHex = asset.unit.slice(56)
+            if (!policyMap.has(policyId)) {
+                policyMap.set(policyId, new Map())
+            }
+            const assetMap = policyMap.get(policyId)!
+            assetMap.set(assetNameHex, (assetMap.get(assetNameHex) ?? 0n) + BigInt(asset.quantity))
+        }
+
+        if (policyMap.size === 0) return null
+
+        const multiAsset = CardanoWASM.MultiAsset.new()
+        policyMap.forEach((assetMap, policyId) => {
+            const assets = CardanoWASM.Assets.new()
+            assetMap.forEach((qty, assetNameHex) => {
+                assets.insert(
+                    CardanoWASM.AssetName.new(this.hexToBytes(assetNameHex)),
+                    CardanoWASM.BigNum.from_str(qty.toString())
+                )
+            })
+            multiAsset.insert(CardanoWASM.ScriptHash.from_hex(policyId), assets)
+        })
+
+        return multiAsset
+    }
+
+    private toWasmUnspentOutputs(utxos: UTxO[]): CardanoWASM.TransactionUnspentOutputs {
+        const wasmUtxos = CardanoWASM.TransactionUnspentOutputs.new()
+
+        for (const utxo of utxos) {
+            const input = CardanoWASM.TransactionInput.new(
+                CardanoWASM.TransactionHash.from_hex(utxo.input.txHash),
+                utxo.input.outputIndex
+            )
+
+            const lovelaceAmount = utxo.output.amount
+                .filter((a) => a.unit === 'lovelace')
+                .reduce((sum, a) => sum + BigInt(a.quantity), 0n)
+
+            const multiAsset = this.buildMultiAssetFromAmounts(utxo.output.amount)
+            const value = multiAsset
+                ? CardanoWASM.Value.new_with_assets(
+                      CardanoWASM.BigNum.from_str(lovelaceAmount.toString()),
+                      multiAsset
+                  )
+                : CardanoWASM.Value.new(CardanoWASM.BigNum.from_str(lovelaceAmount.toString()))
+
+            const output = CardanoWASM.TransactionOutput.new(
+                CardanoWASM.Address.from_bech32(utxo.output.address),
+                value
+            )
+
+            wasmUtxos.add(CardanoWASM.TransactionUnspentOutput.new(input, output))
+        }
+
+        return wasmUtxos
+    }
+
+    createNativeMintPolicy(paymentKeyHash: string, expirySlot?: number): MintPolicyInfo {
+        const keyHash = CardanoWASM.Ed25519KeyHash.from_hex(paymentKeyHash)
+        const pubKeyScript = CardanoWASM.NativeScript.new_script_pubkey(
+            CardanoWASM.ScriptPubkey.new(keyHash)
+        )
+
+        let nativeScript: CardanoWASM.NativeScript
+        if (expirySlot !== undefined) {
+            const scripts = CardanoWASM.NativeScripts.new()
+            scripts.add(pubKeyScript)
+            scripts.add(
+                CardanoWASM.NativeScript.new_timelock_expiry(
+                    CardanoWASM.TimelockExpiry.new_timelockexpiry(
+                        CardanoWASM.BigNum.from_str(String(expirySlot))
+                    )
+                )
+            )
+            nativeScript = CardanoWASM.NativeScript.new_script_all(
+                CardanoWASM.ScriptAll.new(scripts)
+            )
+        } else {
+            nativeScript = pubKeyScript
+        }
+
+        return {
+            nativeScript,
+            policyId: nativeScript.hash().to_hex(),
+            scriptCbor: nativeScript.to_hex(),
+            paymentKeyHash
+        }
+    }
+
+    private resolveMintPolicy(
+        paymentKeyHash: string,
+        scriptCbor?: string,
+        expirySlot?: number
+    ): { nativeScript: CardanoWASM.NativeScript; policyId: string } {
+        if (scriptCbor?.trim()) {
+            const nativeScript = CardanoWASM.NativeScript.from_hex(scriptCbor.trim())
+            return {
+                nativeScript,
+                policyId: nativeScript.hash().to_hex()
+            }
+        }
+
+        const policy = this.createNativeMintPolicy(paymentKeyHash, expirySlot)
+        return {
+            nativeScript: policy.nativeScript,
+            policyId: policy.policyId
+        }
+    }
+
+    /**
+     * Mint native tokens on Cardano L1 using CardanoWASM NativeScript + MintBuilder
+     * (used directly because @hydra-sdk/transaction@1.0.13 leaves _addMintToBuilder empty).
+     */
+    async mintToken(request: MintTokenRequest): Promise<MintTokenResult> {
+        const assetNameStr = request.assetName.trim()
+        if (!assetNameStr) {
+            throw new Error('Asset name is required')
+        }
+
+        const mintQty = BigInt(request.quantity)
+        if (mintQty <= 0n) {
+            throw new Error('Mint quantity must be greater than 0')
+        }
+
+        const wallet = walletService.getWallet()
+        const account = walletService.getAccount()
+        const utxos = await walletService.queryUTxOs(account.baseAddressBech32)
+
+        if (!utxos.length) {
+            throw new Error('No L1 UTxOs found for your address')
+        }
+
+        const { paymentCredentialHash } = Deserializer.deserializeAddress(
+            account.baseAddressBech32
+        )
+        if (!paymentCredentialHash) {
+            throw new Error('Could not derive payment key hash from wallet address')
+        }
+
+        const policy = this.createNativeMintPolicy(paymentCredentialHash, request.expirySlot)
+        const assetNameHex = stringToHex(assetNameStr)
+        const assetName = CardanoWASM.AssetName.new(this.hexToBytes(assetNameHex))
+        const unit = `${policy.policyId}${assetNameHex}`
+
+        const recipientAddress = CardanoWASM.Address.from_bech32(
+            request.recipient?.trim() || account.baseAddressBech32
+        )
+        const changeAddress = CardanoWASM.Address.from_bech32(account.baseAddressBech32)
+
+        const txBuilderWasm = TxBuilder.getTxBuilder(DEFAULT_PROTOCOL_PARAMETERS)
+
+        // Attach MintBuilder with positive quantity
+        const mintBuilder = CardanoWASM.MintBuilder.new()
+        const mintWitness = CardanoWASM.MintWitness.new_native_script(
+            CardanoWASM.NativeScriptSource.new(policy.nativeScript)
+        )
+        mintBuilder.add_asset(mintWitness, assetName, CardanoWASM.Int.from_str(mintQty.toString()))
+        txBuilderWasm.set_mint_builder(mintBuilder)
+
+        // Build output containing minted token + sufficient min-ADA
+        const multiAsset = CardanoWASM.MultiAsset.new()
+        const assets = CardanoWASM.Assets.new()
+        assets.insert(assetName, CardanoWASM.BigNum.from_str(mintQty.toString()))
+        multiAsset.insert(CardanoWASM.ScriptHash.from_hex(policy.policyId), assets)
+
+        const placeholderOutput = CardanoWASM.TransactionOutput.new(
+            recipientAddress,
+            CardanoWASM.Value.new_with_assets(CardanoWASM.BigNum.from_str('0'), multiAsset)
+        )
+        const minAda = TxBuilder.minAda(placeholderOutput, DEFAULT_PROTOCOL_PARAMETERS)
+        const requestedLovelace = request.lovelace ? BigInt(request.lovelace) : 0n
+        const minAdaBigInt = BigInt(minAda.to_str())
+        const outputLovelace = requestedLovelace > minAdaBigInt ? requestedLovelace : minAdaBigInt
+
+        txBuilderWasm.add_output(
+            CardanoWASM.TransactionOutput.new(
+                recipientAddress,
+                CardanoWASM.Value.new_with_assets(
+                    CardanoWASM.BigNum.from_str(outputLovelace.toString()),
+                    multiAsset
+                )
+            )
+        )
+
+        // Optional CIP-25 metadata (label 721)
+        if (request.metadata) {
+            const generalMetadata = CardanoWASM.GeneralTransactionMetadata.new()
+            const cip25Payload = {
+                [policy.policyId]: {
+                    [assetNameStr]: request.metadata
+                }
+            }
+            generalMetadata.insert(
+                CardanoWASM.BigNum.from_str('721'),
+                CardanoWASM.encode_json_str_to_metadatum(
+                    JSON.stringify(cip25Payload),
+                    CardanoWASM.MetadataJsonSchema.NoConversions
+                )
+            )
+            const auxData = CardanoWASM.AuxiliaryData.new()
+            auxData.set_metadata(generalMetadata)
+            txBuilderWasm.set_auxiliary_data(auxData)
+        }
+
+        if (request.expirySlot !== undefined) {
+            txBuilderWasm.set_ttl_bignum(CardanoWASM.BigNum.from_str(String(request.expirySlot)))
+        }
+
+        txBuilderWasm.add_required_signer(CardanoWASM.Ed25519KeyHash.from_hex(paymentCredentialHash))
+
+        txBuilderWasm.add_inputs_from(
+            this.toWasmUnspentOutputs(utxos),
+            CardanoWASM.CoinSelectionStrategyCIP2.LargestFirstMultiAsset
+        )
+        txBuilderWasm.add_change_if_needed(changeAddress)
+
+        const tx = txBuilderWasm.build_tx()
+        const signedTx = await wallet.signTx(tx.to_hex(), false, 0, 0)
+        const txHash = Deserializer.deserializeTx(signedTx).transaction_hash().to_hex()
+
+        await this.submitToL1(signedTx)
+
+        return {
+            txHash,
+            policyId: policy.policyId,
+            assetName: assetNameStr,
+            assetNameHex,
+            unit,
+            quantity: mintQty.toString(),
+            scriptCbor: policy.scriptCbor
+        }
+    }
+
+    /**
+     * Burn native tokens on Cardano L1 using the same NativeScript minting policy.
+     */
+    async burnToken(request: BurnTokenRequest): Promise<BurnTokenResult> {
+        const burnQty = BigInt(request.quantity)
+        if (burnQty <= 0n) {
+            throw new Error('Burn quantity must be greater than 0')
+        }
+
+        const assetNameHex =
+            request.assetNameHex !== undefined
+                ? request.assetNameHex.trim()
+                : request.assetName
+                  ? stringToHex(request.assetName.trim())
+                  : ''
+
+        const wallet = walletService.getWallet()
+        const account = walletService.getAccount()
+        const utxos = await walletService.queryUTxOs(account.baseAddressBech32)
+
+        if (!utxos.length) {
+            throw new Error('No L1 UTxOs found for your address')
+        }
+
+        const { paymentCredentialHash } = Deserializer.deserializeAddress(
+            account.baseAddressBech32
+        )
+        if (!paymentCredentialHash) {
+            throw new Error('Could not derive payment key hash from wallet address')
+        }
+
+        const { nativeScript, policyId } = this.resolveMintPolicy(
+            paymentCredentialHash,
+            request.scriptCbor,
+            request.expirySlot
+        )
+
+        if (request.policyId?.trim() && request.policyId.trim() !== policyId) {
+            throw new Error(
+                `Policy ID mismatch: expected ${policyId} from script, got ${request.policyId.trim()}`
+            )
+        }
+
+        const unit = `${policyId}${assetNameHex}`
+        const availableQty = utxos
+            .flatMap((u) => u.output.amount)
+            .filter((a) => a.unit === unit)
+            .reduce((sum, a) => sum + BigInt(a.quantity), 0n)
+
+        if (availableQty < burnQty) {
+            throw new Error(
+                `Insufficient token balance to burn. Available: ${availableQty.toString()}, requested: ${burnQty.toString()}`
+            )
+        }
+
+        const assetName = CardanoWASM.AssetName.new(this.hexToBytes(assetNameHex))
+        const changeAddress = CardanoWASM.Address.from_bech32(account.baseAddressBech32)
+
+        const txBuilderWasm = TxBuilder.getTxBuilder(DEFAULT_PROTOCOL_PARAMETERS)
+
+        // Attach MintBuilder with negative quantity BEFORE selecting inputs so coin selection includes the token UTxO
+        const mintBuilder = CardanoWASM.MintBuilder.new()
+        const mintWitness = CardanoWASM.MintWitness.new_native_script(
+            CardanoWASM.NativeScriptSource.new(nativeScript)
+        )
+        mintBuilder.add_asset(
+            mintWitness,
+            assetName,
+            CardanoWASM.Int.from_str(`-${burnQty.toString()}`)
+        )
+        txBuilderWasm.set_mint_builder(mintBuilder)
+
+        if (request.expirySlot !== undefined) {
+            txBuilderWasm.set_ttl_bignum(CardanoWASM.BigNum.from_str(String(request.expirySlot)))
+        }
+
+        txBuilderWasm.add_required_signer(CardanoWASM.Ed25519KeyHash.from_hex(paymentCredentialHash))
+
+        txBuilderWasm.add_inputs_from(
+            this.toWasmUnspentOutputs(utxos),
+            CardanoWASM.CoinSelectionStrategyCIP2.LargestFirstMultiAsset
+        )
+        txBuilderWasm.add_change_if_needed(changeAddress)
+
+        const tx = txBuilderWasm.build_tx()
+        const signedTx = await wallet.signTx(tx.to_hex(), false, 0, 0)
+        const txHash = Deserializer.deserializeTx(signedTx).transaction_hash().to_hex()
+
+        await this.submitToL1(signedTx)
+
+        return {
+            txHash,
+            policyId,
+            assetNameHex,
+            unit,
+            burnedQuantity: burnQty.toString()
+        }
     }
 
     private async submitToL1(txCbor: string): Promise<void> {
