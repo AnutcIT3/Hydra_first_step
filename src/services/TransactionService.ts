@@ -70,13 +70,12 @@ export interface BurnTokenResult {
 
 export class TransactionService {
     async sendTransaction(request: TransactionRequest): Promise<string> {
-        const wallet = walletService.getWallet()
-        const account = walletService.getAccount()
+        const baseAddress = walletService.getAddresses().base
 
         // Get UTxOs as UTxO[] for both L2 (Hydra) and L1
         const utxos = request.isHydra
-            ? await hydraService.queryUTxO(account.baseAddressBech32)
-            : await walletService.queryUTxOs(account.baseAddressBech32)
+            ? await hydraService.queryUTxO(baseAddress)
+            : await walletService.queryUTxOs(baseAddress)
 
         if (!utxos.length) {
             throw new Error(
@@ -102,7 +101,7 @@ export class TransactionService {
         let builder = txBuilder
             .setInputs(utxos)
             .txOut(request.recipient, outputs)
-            .changeAddress(account.baseAddressBech32)
+            .changeAddress(baseAddress)
 
         // Add metadata if present (CIP-20 message label 674)
         if (request.metadata) {
@@ -118,8 +117,8 @@ export class TransactionService {
         const tx = await builder.complete()
         const txCbor = tx.to_hex()
 
-        // Sign transaction
-        const signedTx = await wallet.signTx(txCbor, false, 0, 0)
+        // Sign transaction (works for both CIP-30 browser wallets and mnemonic wallets)
+        const signedTx = await walletService.signTx(txCbor, false)
         const txHash = Deserializer.deserializeTx(signedTx).transaction_hash().to_hex()
 
         // Submit transaction
@@ -266,6 +265,52 @@ export class TransactionService {
         }
     }
 
+    private splitMetadataString(value: string, maxBytes = 64): string | string[] {
+        const encoder = new TextEncoder()
+        if (encoder.encode(value).length <= maxBytes) {
+            return value
+        }
+
+        const chunks: string[] = []
+        let current = ''
+        let currentBytes = 0
+
+        for (const char of value) {
+            const charBytes = encoder.encode(char).length
+            if (currentBytes + charBytes > maxBytes) {
+                chunks.push(current)
+                current = char
+                currentBytes = charBytes
+            } else {
+                current += char
+                currentBytes += charBytes
+            }
+        }
+
+        if (current) {
+            chunks.push(current)
+        }
+
+        return chunks
+    }
+
+    private normalizeCip25Metadata(value: unknown): unknown {
+        if (typeof value === 'string') {
+            return this.splitMetadataString(value)
+        }
+        if (Array.isArray(value)) {
+            return value.map((item) => this.normalizeCip25Metadata(item))
+        }
+        if (value && typeof value === 'object') {
+            const result: Record<string, unknown> = {}
+            for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+                result[key] = this.normalizeCip25Metadata(val)
+            }
+            return result
+        }
+        return value
+    }
+
     /**
      * Mint native tokens on Cardano L1 using CardanoWASM NativeScript + MintBuilder
      * (used directly because @hydra-sdk/transaction@1.0.13 leaves _addMintToBuilder empty).
@@ -281,17 +326,14 @@ export class TransactionService {
             throw new Error('Mint quantity must be greater than 0')
         }
 
-        const wallet = walletService.getWallet()
-        const account = walletService.getAccount()
-        const utxos = await walletService.queryUTxOs(account.baseAddressBech32)
+        const baseAddress = walletService.getAddresses().base
+        const utxos = await walletService.queryUTxOs(baseAddress)
 
         if (!utxos.length) {
             throw new Error('No L1 UTxOs found for your address')
         }
 
-        const { paymentCredentialHash } = Deserializer.deserializeAddress(
-            account.baseAddressBech32
-        )
+        const { paymentCredentialHash } = Deserializer.deserializeAddress(baseAddress)
         if (!paymentCredentialHash) {
             throw new Error('Could not derive payment key hash from wallet address')
         }
@@ -302,9 +344,9 @@ export class TransactionService {
         const unit = `${policy.policyId}${assetNameHex}`
 
         const recipientAddress = CardanoWASM.Address.from_bech32(
-            request.recipient?.trim() || account.baseAddressBech32
+            request.recipient?.trim() || baseAddress
         )
-        const changeAddress = CardanoWASM.Address.from_bech32(account.baseAddressBech32)
+        const changeAddress = CardanoWASM.Address.from_bech32(baseAddress)
 
         const txBuilderWasm = TxBuilder.getTxBuilder(DEFAULT_PROTOCOL_PARAMETERS)
 
@@ -341,12 +383,12 @@ export class TransactionService {
             )
         )
 
-        // Optional CIP-25 metadata (label 721)
+        // Optional CIP-25 metadata (label 721) — auto-split strings > 64 UTF-8 bytes
         if (request.metadata) {
             const generalMetadata = CardanoWASM.GeneralTransactionMetadata.new()
             const cip25Payload = {
                 [policy.policyId]: {
-                    [assetNameStr]: request.metadata
+                    [assetNameStr]: this.normalizeCip25Metadata(request.metadata)
                 }
             }
             generalMetadata.insert(
@@ -374,7 +416,7 @@ export class TransactionService {
         txBuilderWasm.add_change_if_needed(changeAddress)
 
         const tx = txBuilderWasm.build_tx()
-        const signedTx = await wallet.signTx(tx.to_hex(), false, 0, 0)
+        const signedTx = await walletService.signTx(tx.to_hex(), true)
         const txHash = Deserializer.deserializeTx(signedTx).transaction_hash().to_hex()
 
         await this.submitToL1(signedTx)
@@ -406,17 +448,14 @@ export class TransactionService {
                   ? stringToHex(request.assetName.trim())
                   : ''
 
-        const wallet = walletService.getWallet()
-        const account = walletService.getAccount()
-        const utxos = await walletService.queryUTxOs(account.baseAddressBech32)
+        const baseAddress = walletService.getAddresses().base
+        const utxos = await walletService.queryUTxOs(baseAddress)
 
         if (!utxos.length) {
             throw new Error('No L1 UTxOs found for your address')
         }
 
-        const { paymentCredentialHash } = Deserializer.deserializeAddress(
-            account.baseAddressBech32
-        )
+        const { paymentCredentialHash } = Deserializer.deserializeAddress(baseAddress)
         if (!paymentCredentialHash) {
             throw new Error('Could not derive payment key hash from wallet address')
         }
@@ -446,7 +485,7 @@ export class TransactionService {
         }
 
         const assetName = CardanoWASM.AssetName.new(this.hexToBytes(assetNameHex))
-        const changeAddress = CardanoWASM.Address.from_bech32(account.baseAddressBech32)
+        const changeAddress = CardanoWASM.Address.from_bech32(baseAddress)
 
         const txBuilderWasm = TxBuilder.getTxBuilder(DEFAULT_PROTOCOL_PARAMETERS)
 
@@ -475,7 +514,7 @@ export class TransactionService {
         txBuilderWasm.add_change_if_needed(changeAddress)
 
         const tx = txBuilderWasm.build_tx()
-        const signedTx = await wallet.signTx(tx.to_hex(), false, 0, 0)
+        const signedTx = await walletService.signTx(tx.to_hex(), true)
         const txHash = Deserializer.deserializeTx(signedTx).transaction_hash().to_hex()
 
         await this.submitToL1(signedTx)
@@ -490,6 +529,12 @@ export class TransactionService {
     }
 
     private async submitToL1(txCbor: string): Promise<void> {
+        // When connected via a CIP-30 browser wallet (e.g. Eternl), submit straight through the wallet
+        if (walletService.isBrowserWallet()) {
+            await walletService.submitTxViaBrowser(txCbor)
+            return
+        }
+
         // Uses Koios Preprod API via Vite proxy (/api/koios -> https://preprod.koios.rest/api/v1)
         const response = await fetch('/api/koios/submittx', {
             method: 'POST',
@@ -517,9 +562,8 @@ export class TransactionService {
             plutusVersion = 'V3'
         } = request
 
-        const wallet = walletService.getWallet()
-        const account = walletService.getAccount()
-        const utxos = await walletService.queryUTxOs(account.baseAddressBech32)
+        const baseAddress = walletService.getAddresses().base
+        const utxos = await walletService.queryUTxOs(baseAddress)
 
         // Find collateral UTxO (>= 5 ADA)
         const collateralUTxO = utxos.find((utxo) =>
@@ -551,10 +595,10 @@ export class TransactionService {
                 collateralUTxO.output.amount,
                 collateralUTxO.output.address
             )
-            .changeAddress(account.baseAddressBech32)
+            .changeAddress(baseAddress)
             .complete()
 
-        const signedTx = await wallet.signTx(tx.to_hex())
+        const signedTx = await walletService.signTx(tx.to_hex(), true)
         await this.submitToL1(signedTx)
 
         return Deserializer.deserializeTx(signedTx).transaction_hash().to_hex()

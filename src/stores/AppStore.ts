@@ -2,7 +2,12 @@
 import { useSyncExternalStore } from 'react'
 import type { UTxO } from '@hydra-sdk/core'
 import { walletService } from '../services/WalletService'
-import type { WalletAddresses, WalletBalance } from '../services/WalletService'
+import type {
+    BrowserWalletInfo,
+    WalletAddresses,
+    WalletBalance,
+    WalletMode
+} from '../services/WalletService'
 import { hydraService } from '../services/HydraService'
 import type { HydraConfig } from '../services/HydraService'
 import { transactionService } from '../services/TransactionService'
@@ -23,6 +28,9 @@ export interface HydraMessageEntry {
 export interface AppState {
     // Wallet state
     isWalletInitialized: boolean
+    walletMode: WalletMode | null
+    connectedWalletName: string
+    availableWallets: BrowserWalletInfo[]
     walletAddresses: WalletAddresses | null
     mnemonic: string
     balance: WalletBalance
@@ -56,6 +64,9 @@ type Listener = () => void
 
 let state: AppState = {
     isWalletInitialized: false,
+    walletMode: null,
+    connectedWalletName: '',
+    availableWallets: [],
     walletAddresses: null,
     mnemonic: '',
     balance: { lovelace: '0', assets: [] },
@@ -131,9 +142,36 @@ function bindHydraListenersOnce() {
 
     hydraService.on('error', (error: any) => {
         setState({
-            error: error?.message || String(error)
+            error: formatError(error)
         })
     })
+}
+
+function formatError(error: unknown): string {
+    console.error('[AppStore Error]', error)
+    if (error instanceof Error) {
+        return error.message
+    }
+    if (typeof error === 'string') {
+        return error
+    }
+    if (error && typeof error === 'object') {
+        const errObj = error as Record<string, unknown>
+        if (typeof errObj.info === 'string') {
+            return errObj.code !== undefined
+                ? `Wallet error (${String(errObj.code)}): ${errObj.info}`
+                : errObj.info
+        }
+        if (typeof errObj.message === 'string') {
+            return errObj.message
+        }
+        try {
+            return JSON.stringify(error)
+        } catch {
+            return String(error)
+        }
+    }
+    return String(error)
 }
 
 function formatAda(lovelaceStr: string): string {
@@ -149,6 +187,33 @@ function formatAda(lovelaceStr: string): string {
 
 export const appActions = {
     // Wallet actions
+    refreshAvailableWallets() {
+        const availableWallets = walletService.getAvailableBrowserWallets()
+        setState({ availableWallets })
+        return availableWallets
+    },
+
+    async connectBrowserWallet(walletKey: string) {
+        setState({ loading: true, error: null, balanceError: null })
+
+        try {
+            const addresses = await walletService.connectBrowserWallet(walletKey)
+            setState({
+                isWalletInitialized: true,
+                walletMode: 'browser',
+                connectedWalletName: walletService.getConnectedWalletName(),
+                walletAddresses: addresses,
+                mnemonic: ''
+            })
+            await appActions.updateBalance()
+        } catch (error: any) {
+            setState({ error: formatError(error) })
+            throw error
+        } finally {
+            setState({ loading: false })
+        }
+    },
+
     async createWallet(mnemonic?: string) {
         setState({ loading: true, error: null, balanceError: null })
 
@@ -156,16 +221,31 @@ export const appActions = {
             await walletService.createWallet(mnemonic)
             setState({
                 isWalletInitialized: true,
+                walletMode: 'mnemonic',
+                connectedWalletName: walletService.getConnectedWalletName(),
                 walletAddresses: walletService.getAddresses(),
                 mnemonic: walletService.getMnemonic()
             })
             await appActions.updateBalance()
         } catch (error: any) {
-            setState({ error: error?.message || String(error) })
+            setState({ error: formatError(error) })
             throw error
         } finally {
             setState({ loading: false })
         }
+    },
+
+    disconnectWallet() {
+        walletService.disconnect()
+        setState({
+            isWalletInitialized: false,
+            walletMode: null,
+            connectedWalletName: '',
+            walletAddresses: null,
+            mnemonic: '',
+            balance: { lovelace: '0', assets: [] },
+            balanceError: null
+        })
     },
 
     async updateBalance() {
@@ -177,7 +257,7 @@ export const appActions = {
         } catch (error: any) {
             // Keep UI usable even if L1 backend proxy isn't configured yet
             setState({
-                balanceError: error?.message || 'Unable to fetch L1 balance'
+                balanceError: formatError(error) || 'Unable to fetch L1 balance'
             })
         }
     },
@@ -194,7 +274,7 @@ export const appActions = {
             bindHydraListenersOnce()
             await hydraService.connect()
         } catch (error: any) {
-            setState({ error: error?.message || String(error) })
+            setState({ error: formatError(error) })
             throw error
         } finally {
             setState({ loading: false })
@@ -210,7 +290,7 @@ export const appActions = {
         try {
             await hydraService.initHead()
         } catch (error: any) {
-            setState({ error: error?.message || String(error) })
+            setState({ error: formatError(error) })
             throw error
         }
     },
@@ -220,7 +300,7 @@ export const appActions = {
         try {
             await hydraService.closeHead()
         } catch (error: any) {
-            setState({ error: error?.message || String(error) })
+            setState({ error: formatError(error) })
             throw error
         }
     },
@@ -232,7 +312,7 @@ export const appActions = {
             setState({ hydraUtxos: utxos })
             return utxos
         } catch (error: any) {
-            setState({ error: error?.message || String(error) })
+            setState({ error: formatError(error) })
             throw error
         }
     },
@@ -264,7 +344,7 @@ export const appActions = {
 
             return txHash
         } catch (error: any) {
-            setState({ error: error?.message || String(error) })
+            setState({ error: formatError(error) })
             throw error
         } finally {
             setState({ loading: false })
@@ -297,7 +377,7 @@ export const appActions = {
 
             return result
         } catch (error: any) {
-            setState({ error: error?.message || String(error) })
+            setState({ error: formatError(error) })
             throw error
         } finally {
             setState({ loading: false })
@@ -329,7 +409,7 @@ export const appActions = {
 
             return result
         } catch (error: any) {
-            setState({ error: error?.message || String(error) })
+            setState({ error: formatError(error) })
             throw error
         } finally {
             setState({ loading: false })
