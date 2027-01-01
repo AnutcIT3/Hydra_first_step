@@ -1,6 +1,9 @@
 // src/services/HydraService.ts
 import { HydraBridge, HexcoreConnector } from '@hydra-sdk/bridge'
+import { convertUTxOToUTxOObject, Deserializer } from '@hydra-sdk/core'
 import type { UTxO } from '@hydra-sdk/core'
+import { TxBuilder } from '@hydra-sdk/transaction'
+import { walletService } from './WalletService'
 
 export interface HydraMessagePayload {
     tag?: string
@@ -219,6 +222,22 @@ export class HydraService extends SimpleEventEmitter {
                     error: payload.validationError
                 })
                 break
+
+            case 'DecommitRequested':
+                this.emit('decommitRequested', payload)
+                break
+
+            case 'DecommitApproved':
+                this.emit('decommitApproved', payload)
+                break
+
+            case 'DecommitFinalized':
+                this.emit('decommitFinalized', payload)
+                break
+
+            case 'DecommitInvalid':
+                this.emit('decommitInvalid', payload)
+                break
         }
     }
 
@@ -244,6 +263,130 @@ export class HydraService extends SimpleEventEmitter {
         }
 
         this.bridge.commands.close()
+    }
+
+    async abortHead(): Promise<void> {
+        if (!this.bridge || !this.isConnected) {
+            throw new Error('Not connected to Hydra Bridge')
+        }
+
+        if (this.headStatus !== 'initializing') {
+            throw new Error(`Cannot abort head in state: ${this.headStatus}`)
+        }
+
+        this.bridge.commands.abort()
+    }
+
+    async fanoutHead(): Promise<void> {
+        if (!this.bridge || !this.isConnected) {
+            throw new Error('Not connected to Hydra Bridge')
+        }
+
+        if (this.headStatus !== 'fanoutpossible') {
+            throw new Error(`Cannot fanout head in state: ${this.headStatus}`)
+        }
+
+        this.bridge.commands.fanout()
+    }
+
+    async commitUtxos(utxos: UTxO[]): Promise<{ txId: string; cborHex: string }> {
+        if (!this.bridge || !this.isConnected) {
+            throw new Error('Not connected to Hydra Bridge')
+        }
+
+        if (this.headStatus !== 'initializing') {
+            throw new Error(`Cannot commit UTxOs in state: ${this.headStatus}. Init Head first.`)
+        }
+
+        const commitBody = utxos.length > 0 ? convertUTxOToUTxOObject(utxos) : {}
+        const draftTx = await this.bridge.commit(commitBody)
+
+        if (!draftTx || !draftTx.cborHex) {
+            throw new Error('Hydra node did not return a draft commit transaction')
+        }
+
+        // Empty commit has no wallet inputs to sign; non-empty commit uses partialSign=true
+        const signedCommitCbor =
+            utxos.length > 0 ? await walletService.signTx(draftTx.cborHex, true) : draftTx.cborHex
+
+        const txId =
+            draftTx.txId || Deserializer.deserializeTx(signedCommitCbor).transaction_hash().to_hex()
+
+        const submitResult = await this.bridge.submitCardanoTransaction({
+            type: 'Witnessed Tx ConwayEra',
+            description: 'Ledger Cddl Format',
+            cborHex: signedCommitCbor,
+            txId
+        })
+
+        if (submitResult && submitResult.tag !== 'TransactionSubmitted') {
+            throw new Error(`Commit submission failed: ${submitResult.tag}`)
+        }
+
+        return {
+            txId,
+            cborHex: signedCommitCbor
+        }
+    }
+
+    async commitEmpty(): Promise<{ txId: string; cborHex: string }> {
+        return this.commitUtxos([])
+    }
+
+    async decommitTransaction(txCbor: string, txId: string, timeout = 30000): Promise<any> {
+        if (!this.bridge || !this.isConnected) {
+            throw new Error('Not connected to Hydra Bridge')
+        }
+
+        if (this.headStatus !== 'open') {
+            throw new Error(`Cannot decommit in state: ${this.headStatus}. Head must be open.`)
+        }
+
+        return this.bridge.decommit({
+            cborHex: txCbor,
+            txId,
+            timeout
+        })
+    }
+
+    async decommitUtxo(
+        utxo: UTxO,
+        recipient?: string,
+        timeout = 30000
+    ): Promise<{ txId: string; result: any }> {
+        if (!this.bridge || !this.isConnected) {
+            throw new Error('Not connected to Hydra Bridge')
+        }
+
+        if (this.headStatus !== 'open') {
+            throw new Error(`Cannot decommit in state: ${this.headStatus}. Head must be open.`)
+        }
+
+        const baseAddress = walletService.getAddresses().base
+        const targetAddress = recipient?.trim() || baseAddress
+
+        const txBuilder = new TxBuilder({
+            isHydra: true,
+            params: { minFeeA: 0, minFeeB: 0 }
+        })
+
+        const tx = await txBuilder
+            .setInputs([utxo])
+            .txOut(targetAddress, utxo.output.amount)
+            .changeAddress(baseAddress)
+            .setFee('0')
+            .complete()
+
+        const signedTx = await walletService.signTx(tx.to_hex(), false)
+        const txId = Deserializer.deserializeTx(signedTx).transaction_hash().to_hex()
+
+        const result = await this.bridge.decommit({
+            cborHex: signedTx,
+            txId,
+            timeout
+        })
+
+        return { txId, result }
     }
 
     async submitTransaction(txCbor: string, txId: string): Promise<any> {

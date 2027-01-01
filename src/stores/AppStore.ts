@@ -41,6 +41,9 @@ export interface AppState {
     headStatus: string
     hydraMessages: HydraMessageEntry[]
     hydraUtxos: UTxO[]
+    l1Utxos: UTxO[]
+    lastCommitTxId: string
+    lastDecommitTxId: string
 
     // Transaction state
     pendingTransactions: string[]
@@ -76,6 +79,9 @@ let state: AppState = {
     headStatus: 'idle',
     hydraMessages: [],
     hydraUtxos: [],
+    l1Utxos: [],
+    lastCommitTxId: '',
+    lastDecommitTxId: '',
 
     pendingTransactions: [],
     transactionHistory: [],
@@ -305,6 +311,94 @@ export const appActions = {
         }
     },
 
+    async abortHead() {
+        setState({ error: null })
+        try {
+            await hydraService.abortHead()
+        } catch (error: any) {
+            setState({ error: formatError(error) })
+            throw error
+        }
+    },
+
+    async fanoutHead() {
+        setState({ error: null })
+        try {
+            await hydraService.fanoutHead()
+        } catch (error: any) {
+            setState({ error: formatError(error) })
+            throw error
+        }
+    },
+
+    async loadL1Utxos() {
+        setState({ loading: true, error: null })
+        try {
+            const baseAddress = walletService.getAddresses().base
+            const l1Utxos = await walletService.queryUTxOs(baseAddress)
+            setState({ l1Utxos })
+            return l1Utxos
+        } catch (error: any) {
+            setState({ error: formatError(error) })
+            throw error
+        } finally {
+            setState({ loading: false })
+        }
+    },
+
+    async commitUtxos(utxos: UTxO[]) {
+        setState({ loading: true, error: null, lastCommitTxId: '' })
+        try {
+            const result = await hydraService.commitUtxos(utxos)
+            setState((prev) => ({
+                lastCommitTxId: result.txId,
+                pendingTransactions: [result.txId, ...prev.pendingTransactions],
+                transactionHistory: [
+                    {
+                        txHash: result.txId,
+                        isHydra: false,
+                        type: 'tx',
+                        timestamp: new Date().toISOString()
+                    },
+                    ...prev.transactionHistory
+                ]
+            }))
+            return result
+        } catch (error: any) {
+            setState({ error: formatError(error) })
+            throw error
+        } finally {
+            setState({ loading: false })
+        }
+    },
+
+    async decommitUtxo(utxo: UTxO, recipient?: string) {
+        setState({ loading: true, error: null, lastDecommitTxId: '' })
+        try {
+            const { txId, result } = await hydraService.decommitUtxo(utxo, recipient)
+            setState((prev) => ({
+                lastDecommitTxId: txId,
+                pendingTransactions: [txId, ...prev.pendingTransactions],
+                transactionHistory: [
+                    {
+                        txHash: txId,
+                        isHydra: true,
+                        type: 'tx',
+                        timestamp: new Date().toISOString()
+                    },
+                    ...prev.transactionHistory
+                ]
+            }))
+            await appActions.refreshHydraUtxos()
+            return { txId, result }
+        } catch (error: any) {
+            setState({ error: formatError(error) })
+            throw error
+        } finally {
+            setState({ loading: false })
+        }
+    },
+
     async refreshHydraUtxos() {
         setState({ error: null })
         try {
@@ -433,7 +527,11 @@ export function useAppStore() {
         ...snapshot,
         formattedBalance: formatAda(snapshot.balance.lovelace),
         canInitHead: snapshot.isHydraConnected && snapshot.headStatus === 'idle',
+        canAbortHead: snapshot.isHydraConnected && snapshot.headStatus === 'initializing',
+        canCommit: snapshot.isHydraConnected && snapshot.headStatus === 'initializing',
         canCloseHead: snapshot.isHydraConnected && snapshot.headStatus === 'open',
+        canDecommit: snapshot.isHydraConnected && snapshot.headStatus === 'open',
+        canFanoutHead: snapshot.isHydraConnected && snapshot.headStatus === 'fanoutpossible',
         canSendHydraTransaction: snapshot.isHydraConnected && snapshot.headStatus === 'open',
         ...appActions
     }
